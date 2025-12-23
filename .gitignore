@@ -1,0 +1,8 @@
+data/
+datasets/
+S3DIS/
+Stanford3dDataset*/
+*.zip
+*.7z
+*.tar
+*.tar.gz
