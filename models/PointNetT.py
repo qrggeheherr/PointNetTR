@@ -27,88 +27,111 @@ try:
 except ImportError:
     raise ImportError("缺少 default.py, hilbert.py 或 z_order.py 文件，无法进行精确序列化！")
 
+def offset2bincount(offset: torch.Tensor) -> torch.Tensor:
+    # offset: (B,) cumulative count, e.g. [n0, n0+n1, ...]
+    return torch.diff(F.pad(offset, (1, 0), value=0))
 
+def batch2offset(batch: torch.Tensor) -> torch.Tensor:
+    # batch: (N,) int64
+    B = int(batch.max().item()) + 1 if batch.numel() > 0 else 0
+    bincount = torch.bincount(batch, minlength=B)
+    return torch.cumsum(bincount, dim=0).to(torch.int32)
+
+def offset2batch(offset: torch.Tensor) -> torch.Tensor:
+    bincount = offset2bincount(offset).to(torch.long)
+    return torch.arange(len(bincount), device=offset.device).repeat_interleave(bincount)
 # ==============================================================================
 # 1. 核心类自主实现：Point (智能数据容器)
 #    完全遵循官方设计思路：管理 Batch、Grid 坐标、序列化顺序
 # ==============================================================================
 
 class Point(dict):
-    """
-    自主实现的 Point 类。
-    作用：连接 Tensor 数据与 PTv3 算法的桥梁。
-    """
-
     def __init__(self, data_dict):
         super().__init__(data_dict)
-        # 必须包含: coord (物理坐标), feat (特征), batch (索引), grid_size (网格大小)
+        # 官方约定：batch/offset 二者有其一即可，自动补齐 :contentReference[oaicite:6]{index=6}
+        if "batch" not in self and "offset" in self:
+            self["batch"] = offset2batch(self["offset"]).to(torch.long)
+        elif "offset" not in self and "batch" in self:
+            self["offset"] = batch2offset(self["batch"])
 
     @property
-    def feat(self):
-        return self["feat"]
-
+    def feat(self): return self["feat"]
     @feat.setter
-    def feat(self, value):
-        self["feat"] = value
+    def feat(self, v): self["feat"] = v
 
     @property
-    def coord(self):
-        return self["coord"]
-
+    def coord(self): return self["coord"]
     @property
-    def batch(self):
-        return self["batch"]
+    def batch(self): return self["batch"]
+    @property
+    def offset(self): return self["offset"]
+    @property
+    def grid_coord(self): return self["grid_coord"]
 
-    def serialization(self, order="z", depth=16):
-        """
-        核心功能：调用 default.py 进行精确序列化，并计算重排索引
-        """
-        # 1. 计算 Grid Coordinate (物理坐标 -> 整数网格)
-        # 这一步是离散化，将连续空间映射到网格
+    def serialization(self, order=("z",), depth=None, shuffle_orders=False):
+        # 1) grid_coord
         if "grid_coord" not in self:
-            # 减去最小值以确保坐标为正 (这对 Morton Code 很重要)
+            assert {"coord", "grid_size"}.issubset(self.keys())
             self["grid_coord"] = torch.div(
                 self.coord - self.coord.min(0)[0],
                 self["grid_size"],
                 rounding_mode="trunc"
             ).int()
 
-        # 2. 调用官方算法计算 Code
-        # 注意：这里直接调用 imported 'official_encode'
-        # 它会自动处理 'z', 'z-trans', 'hilbert', 'hilbert-trans' 并加入 Batch 偏移
-        self["code"] = official_encode(
-            self["grid_coord"],
-            self.batch,
-            depth=depth,
-            order=order
+        # 2) depth 自适应（官方逻辑）
+        if depth is None:
+            depth = int(self.grid_coord.max()).bit_length()
+        self["serialized_depth"] = depth
+        assert depth <= 16  # 官方约束 :contentReference[oaicite:8]{index=8}
+        assert depth * 3 + len(self.offset).bit_length() <= 63  # 官方约束 :contentReference[oaicite:9]{index=9}
+
+        # 3) code / order / inverse 为 (k, n) 结构 :contentReference[oaicite:10]{index=10}
+        if isinstance(order, str):
+            order = (order,)
+        code = [official_encode(self.grid_coord, self.batch, depth=depth, order=o) for o in order]
+        code = torch.stack(code)  # (k, n)
+        order_idx = torch.argsort(code, dim=1)  # (k, n)
+
+        n = code.shape[1]
+        inverse = torch.zeros_like(order_idx).scatter_(
+            dim=1,
+            index=order_idx,
+            src=torch.arange(n, device=order_idx.device).repeat(code.shape[0], 1),
         )
 
-        # 3. 排序 (Argsort)
-        # 获取让点云变得有序的索引
-        idx = torch.argsort(self["code"])
-        self["serialized_order"] = idx
+        if shuffle_orders:
+            perm = torch.randperm(code.shape[0], device=code.device)
+            code = code[perm]
+            order_idx = order_idx[perm]
+            inverse = inverse[perm]
 
-        # 4. 计算逆向索引 (用于 Attention 后还原顺序)
-        # 这步很关键：Features -> Shuffle -> Attention -> Unshuffle
-        self["serialized_inverse"] = torch.argsort(idx)
+        self["serialized_code"] = code
+        self["serialized_order"] = order_idx
+        self["serialized_inverse"] = inverse
 
-    def sparsify(self):
-        """
-        核心功能：为 SpConv 准备索引
-        """
+    def sparsify(self, pad=96):
+        # 官方：sparse_shape 基于 grid_coord 动态生成，避免固定 [2048]^3 :contentReference[oaicite:11]{index=11}
         if "grid_coord" not in self:
+            assert {"coord", "grid_size"}.issubset(self.keys())
             self["grid_coord"] = torch.div(
                 self.coord - self.coord.min(0)[0],
                 self["grid_size"],
                 rounding_mode="trunc"
             ).int()
 
-        # 拼接 Batch Index 和 Grid Coord -> [N, 4]
-        # SpConv 要求 indices 格式通常为 (Batch, X, Y, Z) 或 (Batch, Z, Y, X)
-        # 这里为了兼容性，构建 standard 4D indices
-        indices = torch.cat([self.batch.unsqueeze(-1).int(), self["grid_coord"]], dim=1)
+        sparse_shape = (torch.max(self.grid_coord, dim=0).values + pad).tolist()
+        self["sparse_shape"] = sparse_shape
+        indices = torch.cat([self.batch.unsqueeze(-1).int(), self.grid_coord.int()], dim=1).contiguous()
         self["sparse_indices"] = indices
 
+        if spconv is not None:
+            bs = int(self.batch.max().item()) + 1
+            self["sparse_conv_feat"] = spconv.SparseConvTensor(
+                features=self.feat,
+                indices=indices,
+                spatial_shape=sparse_shape,
+                batch_size=bs,
+            )
 
 # ==============================================================================
 # 2. 核心类自主实现：Block (PTv3 Transformer Block)
@@ -116,116 +139,145 @@ class Point(dict):
 # ==============================================================================
 
 class SerializedAttention(nn.Module):
-    def __init__(self, channels, num_heads, patch_size):
+    def __init__(self, channels, num_heads, patch_size_max=1024, order_index=0,
+                 attn_drop=0.0, proj_drop=0.0, enable_flash=False):
         super().__init__()
+        assert channels % num_heads == 0
+        self.channels = channels
         self.num_heads = num_heads
         self.scale = (channels // num_heads) ** -0.5
-        self.patch_size = patch_size
+        self.order_index = order_index
+        self.enable_flash = enable_flash  # 这里建议 False：无需 flash_attn，也能按官方逻辑避免跨样本 patch
+        self.patch_size_max = patch_size_max
+        self.patch_size = 0 if not enable_flash else patch_size_max
+
         self.qkv = nn.Linear(channels, channels * 3, bias=True)
         self.proj = nn.Linear(channels, channels, bias=True)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj_drop = nn.Dropout(proj_drop)
         self.softmax = nn.Softmax(dim=-1)
 
+    @torch.no_grad()
+    def get_padding_and_inverse(self, point: Point):
+        # 官方缓存键 :contentReference[oaicite:13]{index=13}
+        pad_key, unpad_key, cu_key = "pad", "unpad", "cu_seqlens_key"
+        if pad_key in point and unpad_key in point and cu_key in point:
+            return point[pad_key], point[unpad_key], point[cu_key]
+
+        offset = point.offset
+        bincount = offset2bincount(offset)
+        K = self.patch_size
+
+        bincount_pad = (torch.div(bincount + K - 1, K, rounding_mode="trunc") * K)
+        mask_pad = bincount > K  # 官方：仅当点数大于 patch_size 才 pad :contentReference[oaicite:14]{index=14}
+        bincount_pad = (~mask_pad) * bincount + mask_pad * bincount_pad
+
+        _offset = F.pad(offset, (1, 0))
+        _offset_pad = F.pad(torch.cumsum(bincount_pad, dim=0), (1, 0))
+        pad = torch.arange(_offset_pad[-1], device=offset.device)
+        unpad = torch.arange(_offset[-1], device=offset.device)
+
+        cu_seqlens = []
+        for i in range(len(offset)):
+            unpad[_offset[i]:_offset[i+1]] += _offset_pad[i] - _offset[i]
+            if bincount[i] != bincount_pad[i]:
+                # 官方：pad 的部分用该样本最后一个完整 patch 的尾部复制填充 :contentReference[oaicite:15]{index=15}
+                pad[_offset_pad[i+1] - K + (bincount[i] % K): _offset_pad[i+1]] = \
+                    pad[_offset_pad[i+1] - 2*K + (bincount[i] % K): _offset_pad[i+1] - K]
+            pad[_offset_pad[i]:_offset_pad[i+1]] -= _offset_pad[i] - _offset[i]
+            cu_seqlens.append(torch.arange(_offset_pad[i], _offset_pad[i+1], step=K,
+                                           dtype=torch.int32, device=offset.device))
+
+        point[pad_key] = pad
+        point[unpad_key] = unpad
+        point[cu_key] = F.pad(torch.cat(cu_seqlens), (0, 1), value=_offset_pad[-1])
+        return point[pad_key], point[unpad_key], point[cu_key]
+
     def forward(self, point: Point):
-        # --- 步骤 1: 重排 (Shuffle) ---
-        # 根据 serialization 计算出的顺序，将点在内存中物理排布在一起
-        idx = point["serialized_order"]
-        feat = point.feat[idx]
+        # 关键：关闭 flash 时，按官方做法把 patch_size 自动缩到当前 batch 内最小点数
+        if not self.enable_flash:
+            self.patch_size = min(int(offset2bincount(point.offset).min().item()), self.patch_size_max)
 
-        # --- 步骤 2: Padding (补齐 Patch) ---
-        # 官方实现中 Patch Attention 需要固定长度
-        N, C = feat.shape
-        pad_len = (self.patch_size - N % self.patch_size) % self.patch_size
-        if pad_len > 0:
-            feat = F.pad(feat, (0, 0, 0, pad_len))
+        H, K, C = self.num_heads, self.patch_size, self.channels
+        pad, unpad, _ = self.get_padding_and_inverse(point)
 
-        # --- 步骤 3: Attention 计算 ---
-        # [N_padded, C] -> [N_patches, Patch_Size, C]
-        feat_patch = feat.view(-1, self.patch_size, C)
+        order = point["serialized_order"][self.order_index][pad]
+        inverse = unpad[point["serialized_inverse"][self.order_index]]
 
-        B_p, S_p, _ = feat_patch.shape
-        # standard attention logic
-        qkv = self.qkv(feat_patch).reshape(B_p, S_p, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]
-        attn = (q @ k.transpose(-2, -1)) * self.scale
+        qkv = self.qkv(point.feat)[order]  # (N', 3C)
+        q, k, v = qkv.reshape(-1, K, 3, H, C // H).permute(2, 0, 3, 1, 4).unbind(0)
+
+        attn = (q * self.scale) @ k.transpose(-2, -1)   # (Npatch, H, K, K)
         attn = self.softmax(attn)
-        x = (attn @ v).transpose(1, 2).reshape(B_p, S_p, C)
+        attn = self.attn_drop(attn)
+        feat = (attn @ v).transpose(1, 2).reshape(-1, C)
 
-        # --- 步骤 4: Unpadding & 还原 (Unshuffle) ---
-        x = x.reshape(-1, C)
-        if pad_len > 0:
-            x = x[:N]
-        x = self.proj(x)
+        feat = feat[inverse]
+        feat = self.proj_drop(self.proj(feat))
+        point.feat = feat
+        return point
 
-        # 关键：利用逆向索引，将特征放回原始的物理位置
-        inv_idx = point["serialized_inverse"]
-        restored_x = x[inv_idx]
-
-        return restored_x
 
 
 class PTv3Block(nn.Module):
-    def __init__(self, channels, num_heads, patch_size, cpe_key):
+    def __init__(self, channels, num_heads, patch_size_max, cpe_key, order_index=0):
         super().__init__()
-        # 1. CPE (几何位置编码)
+        self.channels = channels
+
+        # CPE：按官方思路，依赖 point.sparse_conv_feat + indice_key :contentReference[oaicite:18]{index=18}
         if spconv is not None:
-            self.cpe = spconv.SparseSequential(
-                spconv.SubMConv3d(channels, channels, kernel_size=3, bias=True, indice_key=cpe_key),
-                nn.Linear(channels, channels, bias=False),
-                nn.LayerNorm(channels)
+            self.cpe_conv = spconv.SubMConv3d(
+                channels, channels, kernel_size=3, bias=True, indice_key=cpe_key
             )
+            self.cpe_fc = nn.Linear(channels, channels, bias=False)
+            self.cpe_ln = nn.LayerNorm(channels)
         else:
-            self.cpe = None
+            self.cpe_conv = None
 
-        # 2. Attention (全局上下文)
         self.norm1 = nn.LayerNorm(channels)
-        self.attn = SerializedAttention(channels, num_heads, patch_size)
+        self.attn = SerializedAttention(
+            channels=channels,
+            num_heads=num_heads,
+            patch_size_max=patch_size_max,
+            order_index=order_index,
+            enable_flash=False,  # 建议先关掉，先稳定训练
+        )
 
-        # 3. MLP (特征精炼)
         self.norm2 = nn.LayerNorm(channels)
         self.mlp = nn.Sequential(
             nn.Linear(channels, channels * 4),
             nn.GELU(),
-            nn.Linear(channels * 4, channels)
+            nn.Linear(channels * 4, channels),
         )
 
     def forward(self, point: Point):
-        # CPE 分支
-        if self.cpe is not None:
-            sparse_input = spconv.SparseConvTensor(
-                point.feat, point["sparse_indices"],
-                spatial_shape=[2048] * 3, batch_size=int(point.batch.max().item() + 1)
-            )
-            point.feat = point.feat + self.cpe(sparse_input).features
+        # --- CPE ---
+        if self.cpe_conv is not None:
+            if "sparse_conv_feat" not in point:
+                point.sparsify()
+            s = point["sparse_conv_feat"]
+            s = self.cpe_conv(s)
+            cpe_feat = self.cpe_ln(self.cpe_fc(s.features))
+            point.feat = point.feat + cpe_feat
+            point["sparse_conv_feat"] = s.replace_feature(point.feat)
 
-        # Attention 分支 (Pre-Norm & Residual)
+        # --- Attention (Pre-Norm) ---
         shortcut = point.feat
-        point.feat = shortcut + self.attn(point)  # Attention内部已处理 Norm? 通常外面处理
-        # 修正：Attention 类里没写 Norm，我们在外面写
-        # 正确顺序：x = x + attn(norm1(x))
-        # 但由于 SerializedAttention 输入是 Point，为了方便，我们把 Norm 放在 Attention 前面
-        # 这里为了代码简洁，假设 attn 内部处理重排，norm 在外部：
+        point.feat = self.norm1(point.feat)
+        point = self.attn(point)
+        point.feat = shortcut + point.feat
 
-        # 严谨写法：
-        # 1. Norm -> Attention -> Add
-        # 注意：attn 需要 normalized features，但要保持 point 结构
-        # 这里简化处理：直接在 attn 前 norm 整个 feat
-        # (实际官方代码 Block 内部逻辑较复杂，这里采用标准 Pre-Norm Transformer 结构)
-
-        # 修正逻辑：
-        x = point.feat
-        x = self.norm1(x)
-        # 临时替换 feat 进去算 Attention
-        point.feat = x
-        delta = self.attn(point)
-        # 恢复 feat 并加残差
-        point.feat = shortcut + delta
-
-        # MLP 分支
+        # --- MLP (Pre-Norm) ---
         shortcut = point.feat
-        x = self.norm2(x)
+        x = self.norm2(point.feat)
         point.feat = shortcut + self.mlp(x)
 
+        # 官方：Block 末尾把 sparse_conv_feat 的 feature 同步 :contentReference[oaicite:19]{index=19}
+        if spconv is not None and "sparse_conv_feat" in point:
+            point["sparse_conv_feat"] = point["sparse_conv_feat"].replace_feature(point.feat)
+
         return point
+
 
 
 # ==============================================================================
@@ -349,24 +401,22 @@ class PointNetFeaturePropagation(nn.Module):
 # ==============================================================================
 
 class PTv3DecoderStage(nn.Module):
-    """
-    解码层：把 PointNet++ 的 Tensor 数据转换成 PTv3 的 Point 数据流
-    """
-
-    def __init__(self, in_channels, num_blocks, order_type, grid_size, num_heads=8, patch_size=1024):
+    def __init__(self, in_channels, num_blocks, order_type, grid_size,
+                 num_heads=8, patch_size=1024):
         super().__init__()
         self.order_type = order_type
-        self.grid_size = grid_size
+        self.grid_size = float(grid_size)
 
-        # 实例化自主实现的 PTv3Block
         self.blocks = nn.ModuleList()
+        cpe_key = f"dec_stage_{order_type}_{in_channels}"
         for i in range(num_blocks):
             self.blocks.append(
                 PTv3Block(
                     channels=in_channels,
                     num_heads=num_heads,
-                    patch_size=patch_size,
-                    cpe_key=f"dec_cpe_{order_type}_{in_channels}"  # 唯一的 Key 防止 SpConv 冲突
+                    patch_size_max=patch_size,
+                    cpe_key=cpe_key,
+                    order_index=0,  # 本 stage 只有一个 order
                 )
             )
 
@@ -374,35 +424,27 @@ class PTv3DecoderStage(nn.Module):
         B, C, N = x.shape
         device = x.device
 
-        # 1. Tensor -> Flatten (B*N)
         feat_flat = x.permute(0, 2, 1).reshape(-1, C).contiguous()
         coord_flat = xyz.permute(0, 2, 1).reshape(-1, 3).contiguous()
-
-        # 2. 生成 Batch Index (用于 PTv3 序列化隔离)
         batch_idx = torch.arange(B, device=device).repeat_interleave(N)
 
-        # 3. 封装进我们自定义的 Point 类
-        point_dict = {
+        point = Point({
             "coord": coord_flat,
             "feat": feat_flat,
             "batch": batch_idx,
-            "grid_size": torch.tensor(self.grid_size, device=device)
-        }
-        point = Point(point_dict)
+            "grid_size": self.grid_size,
+            # offset 会在 Point.__init__ 里自动由 batch 生成 :contentReference[oaicite:21]{index=21}
+        })
 
-        # 4. 核心算法调用
-        # (A) 序列化：内部会调用 default.encode -> z_order/hilbert
-        point.serialization(order=self.order_type)
-        # (B) 稀疏化：为 Block 里的 CPE 准备索引
-        point.sparsify()
+        point.serialization(order=(self.order_type,), depth=None, shuffle_orders=False)
+        point.sparsify(pad=96)
 
-        # 5. 执行 Transformer Blocks
         for block in self.blocks:
             point = block(point)
 
-        # 6. Flatten -> Tensor (B, C, N)
         out_feat = point.feat.view(B, N, C).permute(0, 2, 1)
         return out_feat
+
 
 
 class HybridPTv3UNet(nn.Module):
@@ -421,19 +463,19 @@ class HybridPTv3UNet(nn.Module):
         # --- Decoder (PTv3 + PointNet++ Fusion) ---
 
         # Dec 1 (Bottleneck): Z-Order, 2 Blocks, Grid=0.32
-        self.dec1_ptv3 = PTv3DecoderStage(in_channels=512, num_blocks=2, order_type="z", grid_size=0.4)
+        self.dec1_ptv3 = PTv3DecoderStage(in_channels=512, num_blocks=2, order_type="z", grid_size=0.32)
         self.fp1 = PointNetFeaturePropagation(in_channel=512 + 256, mlp=[256, 256])
 
         # Dec 2: Transposed Z, 2 Blocks, Grid=0.16
-        self.dec2_ptv3 = PTv3DecoderStage(in_channels=256, num_blocks=2, order_type="z-trans", grid_size=0.2)
+        self.dec2_ptv3 = PTv3DecoderStage(in_channels=256, num_blocks=2, order_type="z-trans", grid_size=0.16)
         self.fp2 = PointNetFeaturePropagation(in_channel=256 + 128, mlp=[128, 128])
 
         # Dec 3: Hilbert, 4 Blocks, Grid=0.08
-        self.dec3_ptv3 = PTv3DecoderStage(in_channels=128, num_blocks=4, order_type="hilbert", grid_size=0.1)
+        self.dec3_ptv3 = PTv3DecoderStage(in_channels=128, num_blocks=4, order_type="hilbert", grid_size=0.08)
         self.fp3 = PointNetFeaturePropagation(in_channel=128 + 64, mlp=[64, 64])
 
         # Dec 4: Transposed Hilbert, 2 Blocks, Grid=0.04
-        self.dec4_ptv3 = PTv3DecoderStage(in_channels=64, num_blocks=2, order_type="hilbert-trans", grid_size=0.05)
+        self.dec4_ptv3 = PTv3DecoderStage(in_channels=64, num_blocks=2, order_type="hilbert-trans", grid_size=0.04)
         self.fp4 = PointNetFeaturePropagation(in_channel=64 + 32, mlp=[32, 32, 32])
 
         self.seg_head = nn.Conv1d(32, num_classes, 1)
@@ -473,4 +515,5 @@ class HybridPTv3UNet(nn.Module):
 
         logits = self.seg_head(l0_points)
         return logits.permute(0, 2, 1)
+
 
